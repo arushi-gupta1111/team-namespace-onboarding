@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+if [[ $# != 3 || $1 != --context || -z $2 ]]; then
+  echo 'Usage: onboard-team --context CONTEXT TEAM' >&2
+  exit 2
+fi
+
+context=$2
+team=$3
+if [[ ${#team} -gt 63 || ! $team =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+  echo 'Team must be 1–63 characters: lowercase letters, digits, and internal hyphens.' >&2
+  exit 2
+fi
+case $team in
+  default|kube-*) echo 'Choose a team name other than default or a name starting with kube-.' >&2; exit 2 ;;
+esac
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+kubectl=(kubectl --context "$context")
+render_namespace() {
+  sed "s/__TEAM__/$team/g" "$root/manifests/namespace.yaml"
+}
+
+namespace_state=$("${kubectl[@]}" get namespace "$team" --ignore-not-found \
+  -o 'jsonpath={.metadata.name}/{.metadata.labels.app\.kubernetes\.io/managed-by}/{.status.phase}')
+if [[ -z $namespace_state ]]; then
+  render_namespace | "${kubectl[@]}" create --dry-run=server -f - >/dev/null
+else
+  if [[ $namespace_state != "$team/onboard-team/"* ]]; then
+    echo "Namespace '$team' already exists and is not managed by onboard-team." >&2
+    exit 1
+  fi
+  if [[ $namespace_state != "$team/onboard-team/Active" ]]; then
+    echo "Namespace '$team' is not active. Wait for it to be ready or choose another name." >&2
+    exit 1
+  fi
+  render_namespace | "${kubectl[@]}" apply --dry-run=server -f - >/dev/null
+fi
+
+read_positive_integer() {
+  local prompt=$1 variable=$2 minimum=${3:-1} maximum=${4:-999999999}
+  local minimum_label=${5:-} maximum_label=${6:-} value error
+  while true; do
+    if [[ -t 0 ]]; then
+      printf '%s: ' "$prompt" >&2
+    fi
+    if ! IFS= read -r value; then
+      printf '\nInput ended before %s was provided.\n' "$prompt" >&2
+      exit 2
+    fi
+
+    if [[ ! $value =~ ^[1-9][0-9]{0,8}$ ]]; then
+      error="$prompt must be a positive whole number of up to nine digits."
+    elif (( value < minimum )); then
+      error="$prompt ($value) cannot be below $minimum_label ($minimum)."
+    elif (( value > maximum )); then
+      error="$prompt ($value) cannot exceed $maximum_label ($maximum)."
+    else
+      printf -v "$variable" '%s' "$value"
+      return
+    fi
+
+    printf '%s\n' "$error" >&2
+    if [[ ! -t 0 ]]; then
+      exit 2
+    fi
+  done
+}
+
+read_positive_integer 'Namespace CPU requests (millicores)' quota_cpu_request
+read_positive_integer 'Namespace CPU limits (millicores)' quota_cpu_limit \
+  "$quota_cpu_request" 999999999 'namespace CPU requests'
+read_positive_integer 'Namespace memory requests (MiB)' quota_memory_request
+read_positive_integer 'Namespace memory limits (MiB)' quota_memory_limit \
+  "$quota_memory_request" 999999999 'namespace memory requests'
+read_positive_integer 'Maximum pods' quota_pods
+read_positive_integer 'Maximum Services' quota_services
+
+read_positive_integer 'Default container CPU request (millicores)' default_cpu_request \
+  1 "$quota_cpu_request" '' 'namespace CPU requests'
+read_positive_integer 'Default container CPU limit (millicores)' default_cpu_limit \
+  "$default_cpu_request" "$quota_cpu_limit" 'default container CPU request' 'namespace CPU limits'
+read_positive_integer 'Default container memory request (MiB)' default_memory_request \
+  1 "$quota_memory_request" '' 'namespace memory requests'
+read_positive_integer 'Default container memory limit (MiB)' default_memory_limit \
+  "$default_memory_request" "$quota_memory_limit" 'default container memory request' 'namespace memory limits'
+
+render() {
+  sed -e "s/__TEAM__/$team/g" \
+    -e "s/__QUOTA_CPU_REQUEST__/${quota_cpu_request}m/g" \
+    -e "s/__QUOTA_CPU_LIMIT__/${quota_cpu_limit}m/g" \
+    -e "s/__QUOTA_MEMORY_REQUEST__/${quota_memory_request}Mi/g" \
+    -e "s/__QUOTA_MEMORY_LIMIT__/${quota_memory_limit}Mi/g" \
+    -e "s/__QUOTA_PODS__/$quota_pods/g" \
+    -e "s/__QUOTA_SERVICES__/$quota_services/g" \
+    -e "s/__DEFAULT_CPU_REQUEST__/${default_cpu_request}m/g" \
+    -e "s/__DEFAULT_CPU_LIMIT__/${default_cpu_limit}m/g" \
+    -e "s/__DEFAULT_MEMORY_REQUEST__/${default_memory_request}Mi/g" \
+    -e "s/__DEFAULT_MEMORY_LIMIT__/${default_memory_limit}Mi/g" \
+    "$root/manifests/$1.yaml"
+}
+
+# Create an absent namespace atomically so concurrent creation cannot adopt it.
+if [[ -z $namespace_state ]]; then
+  render_namespace | "${kubectl[@]}" create --save-config -f -
+else
+  render_namespace | "${kubectl[@]}" apply -f -
+fi
+
+render guardrails | "${kubectl[@]}" apply -f -
+render access | "${kubectl[@]}" apply -f -

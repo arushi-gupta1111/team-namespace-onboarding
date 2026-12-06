@@ -1,0 +1,156 @@
+Manual testing
+==============
+
+Use a fresh local team-namespace-onboarding cluster and run these steps from the repository root in the same terminal. This walkthrough creates a separate manual-demo team. Run the operator commands with your local cluster admin credentials.
+
+1. Check invalid names and namespace ownership
+
+ctx=k3d-team-namespace-onboarding
+team=manual-demo
+outside=manual-demo-outside
+
+kubectl --context "$ctx" get nodes
+./onboard-team --context "$ctx" Bad_Team
+./onboard-team --context "$ctx" kube-manual-demo
+
+kubectl --context "$ctx" create namespace "$outside"
+./onboard-team --context "$ctx" "$outside"
+
+Wait for the local node to be Ready. Both invalid names should be rejected. The last onboarding command should report that the outside namespace is unmanaged. All three commands should exit before prompting for limits.
+
+2. Onboard the team and check repeat runs
+
+./onboard-team --context "$ctx" "$team"
+
+Enter these values in prompt order.
+
+| Prompt | Value |
+|---|---:|
+| Namespace CPU requests (millicores) | 2200 |
+| Namespace CPU limits (millicores) | 4400 |
+| Namespace memory requests (MiB) | 2304 |
+| Namespace memory limits (MiB) | 4608 |
+| Maximum pods | 24 |
+| Maximum Services | 12 |
+| Default container CPU request (millicores) | 110 |
+| Default container CPU limit (millicores) | 550 |
+| Default container memory request (MiB) | 144 |
+| Default container memory limit (MiB) | 288 |
+
+To test interactive validation, enter 0 at the ninth prompt, then enter 144 when it asks for that field again. You should proceed to the tenth prompt with the first eight answers retained.
+
+kubectl --context "$ctx" -n "$team" describe resourcequota team-quota
+kubectl --context "$ctx" -n "$team" describe limitrange container-defaults
+kubectl --context "$ctx" -n "$team" get role,rolebinding,networkpolicy
+
+printf '%s\n' 2200 4400 2304 4608 24 12 110 550 144 288 |
+  ./onboard-team --context "$ctx" "$team"
+
+Check that the quotas and defaults match the table. The namespace should have three NetworkPolicies, one Role, and one RoleBinding. The second onboarding run should report all eight objects as unchanged.
+
+3. Impersonate a team member and check access
+
+team_kubectl() {
+  kubectl --context "$ctx" --as=manual-demo-user \
+    --as-group="team:$team" --as-group=system:authenticated "$@"
+}
+
+team_kubectl -n "$team" get pods
+team_kubectl -n "$outside" get pods
+team_kubectl get nodes
+team_kubectl -n "$team" get rolebindings
+team_kubectl -n "$team" get networkpolicies
+
+Only the first command should succeed. The remaining commands should return Forbidden. An empty pod list in the team namespace is expected before deploying anything.
+
+4. Deploy and debug as the team
+
+Define this helper to generate a Pod Security–compliant HTTP workload. It omits resources so that you can see the defaults Kubernetes applies.
+
+demo_manifest() {
+  cat <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: $1
+spec:
+  selector:
+    matchLabels: {app: $1}
+  template:
+    metadata:
+      labels: {app: $1}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: http
+          image: busybox:1.37.0
+          command: [sh, -ec, "echo ready; httpd -f -p 8080 -h /etc"]
+          readinessProbe:
+            tcpSocket: {port: 8080}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+YAML
+}
+
+demo_manifest tenant | team_kubectl -n "$team" apply -f -
+demo_manifest client | team_kubectl -n "$team" apply -f -
+demo_manifest control | kubectl --context "$ctx" -n "$outside" apply -f -
+
+team_kubectl -n "$team" rollout status deployment/tenant --timeout=120s
+team_kubectl -n "$team" rollout status deployment/client --timeout=120s
+kubectl --context "$ctx" -n "$outside" rollout status deployment/control --timeout=120s
+team_kubectl -n "$team" logs deployment/tenant
+team_kubectl -n "$team" exec deployment/tenant -- id
+team_kubectl -n "$team" describe pods -l app=tenant
+
+The logs should print ready and id should report UID 65534. The pod description should show requests of 110m CPU and 144Mi memory, and limits of 550m CPU and 288Mi memory.
+
+5. Verify network isolation and DNS
+
+tenant_ip=$(team_kubectl -n "$team" get pod -l app=tenant -o jsonpath='{.items[0].status.podIP}')
+control_ip=$(kubectl --context "$ctx" -n "$outside" get pod -l app=control -o jsonpath='{.items[0].status.podIP}')
+
+# Both control probes should succeed.
+team_kubectl -n "$team" exec deployment/client -- wget -T 3 -O - "http://$tenant_ip:8080/hostname"
+kubectl --context "$ctx" -n "$outside" exec deployment/control -- wget -T 3 -O - "http://$control_ip:8080/hostname"
+
+# Both cross-namespace probes should time out or return connection refused.
+kubectl --context "$ctx" -n "$outside" exec deployment/control -- wget -T 3 -O - "http://$tenant_ip:8080/hostname"
+team_kubectl -n "$team" exec deployment/client -- wget -T 3 -O - "http://$control_ip:8080/hostname"
+
+# The cluster DNS lookup should succeed.
+team_kubectl -n "$team" exec deployment/tenant -- nslookup kubernetes.default.svc.cluster.local
+
+The first two HTTP probes show that both servers are running before you test the blocked paths. Using Pod IPs keeps the isolation test independent of DNS.
+
+6. Verify quota enforcement and Pod Security
+
+Generate a Pod manifest from the demo Deployment and use server-side dry runs. These commands exercise admission without creating Pods.
+
+demo_pod() {
+  demo_manifest admission-test |
+    awk 'BEGIN {print "apiVersion: v1\nkind: Pod\nmetadata:\n  name: admission-test"}
+         /^    spec:$/ {pod=1}
+         pod {print substr($0, 5)}'
+}
+
+demo_pod | sed '/^      image:/a\
+      resources: {requests: {cpu: "5", memory: 144Mi}, limits: {cpu: "5", memory: 288Mi}}
+' | team_kubectl -n "$team" create --dry-run=server -f -
+
+demo_pod | sed 's/allowPrivilegeEscalation: false/privileged: true/' |
+  team_kubectl -n "$team" create --dry-run=server -f -
+
+The first command should report exceeded quota because the Pod's CPU request exceeds the team budget. The second should report violates PodSecurity because the container requests privileged access.
+
+7. Clean up the manual test
+
+kubectl --context "$ctx" delete namespace "$team" "$outside"
+
+This removes both test namespaces and their demo deployments. Run ./tests/smoke.sh "$ctx" if you also want the automated checks.
